@@ -1,0 +1,55 @@
+#!/bin/sh
+set -eu
+
+PULL_BIN="${NIRI_PULL_WINDOW:-${XDG_BIN_HOME:-$HOME/.local/bin}/niri-pull-window}"
+
+if [ -n "${FIREFOX_BIN:-}" ]; then
+    APP_BIN="$FIREFOX_BIN"
+elif [ -x /usr/bin/firefox-bin ]; then
+    APP_BIN=/usr/bin/firefox-bin
+elif [ -x /usr/bin/firefox ]; then
+    APP_BIN=/usr/bin/firefox
+else
+    echo "firefox wrapper: could not find /usr/bin/firefox-bin or /usr/bin/firefox" >&2
+    exit 127
+fi
+
+has_target_or_action=0
+skip_next=0
+for arg in "$@"; do
+    if [ "$skip_next" -eq 1 ]; then
+        skip_next=0
+        continue
+    fi
+    case "$arg" in
+        --name|--class|-name|-class)
+            skip_next=1
+            ;;
+        --name=*|--class=*|-name=*|-class=*)
+            ;;
+        *)
+            has_target_or_action=1
+            break
+            ;;
+    esac
+done
+
+if [ "$has_target_or_action" -eq 0 ]; then
+    exec "$PULL_BIN" \
+        --app-id '(?i)^(firefox|firefox-bin|org\.mozilla\.firefox)$' \
+        --exclude-title '^Picture-in-Picture$' \
+        --existing-append-arg '--new-tab' \
+        --existing-append-arg 'about:newtab' \
+        -- "$APP_BIN" "$@"
+fi
+
+exec "$PULL_BIN" \
+    --app-id '(?i)^(firefox|firefox-bin|org\.mozilla\.firefox)$' \
+    --exclude-title '^Picture-in-Picture$' \
+    --skip-arg '--new-window' --skip-arg '-new-window' \
+    --skip-arg '--private-window' --skip-arg '-private-window' \
+    --skip-arg '--ProfileManager' --skip-arg '-P' \
+    --skip-arg '--no-remote' --skip-arg '--headless' --skip-arg '--screenshot' \
+    --skip-arg '--version' --skip-arg '-v' \
+    --skip-arg '--help' --skip-arg '-h' \
+    -- "$APP_BIN" "$@"

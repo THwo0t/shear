@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+
+PULL_BIN="${NIRI_PULL_WINDOW:-${XDG_BIN_HOME:-$HOME/.local/bin}/niri-pull-window}"
+APP_BIN="${WECHAT_BIN:-/usr/bin/wechat}"
+
+# Bundled Qt 5 does not reliably activate text-input-v3 under niri; use Fcitx XWayland bridge.
+export QT_QPA_PLATFORM=xcb
+export QT_IM_MODULE=fcitx
+export QT_IM_MODULES=fcitx
+unset QT_WAYLAND_TEXT_INPUT_PROTOCOL
+
+exec "$PULL_BIN" \
+    --app-id '(?i)^(wechat|com\.tencent\.wechat)$' \
+    --exclude-title '^(Photos and Videos|图片和视频)$' \
+    -- "$APP_BIN" "$@"

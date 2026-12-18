@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+
+PULL_BIN="${NIRI_PULL_WINDOW:-${XDG_BIN_HOME:-$HOME/.local/bin}/niri-pull-window}"
+APP_BIN="${FCITX5_CONFIGTOOL_BIN:-/usr/bin/fcitx5-configtool}"
+
+exec "$PULL_BIN" \
+    --focus-if-exists \
+    --app-id '(?i)^(org\.fcitx\.fcitx5-config-qt|fcitx5-config-qt|fcitx5-configtool)$' \
+    --skip-arg '--help' --skip-arg '-h' \
+    -- "$APP_BIN" "$@"

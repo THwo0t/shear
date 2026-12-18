@@ -1,0 +1,963 @@
+diff --git a/src/input/mod.rs b/src/input/mod.rs
+index f1ad493..f9b1278 100644
+--- a/src/input/mod.rs
++++ b/src/input/mod.rs
+@@ -2466,27 +2466,33 @@ impl State {
+         let spatial_grab = pointer.with_grab(|_, grab| {
+             let grab = grab.as_any();
+             if let Some(grab) = grab.downcast_ref::<SpatialMovementGrab>() {
+-                if let Some(output) = grab.view_offset_output() {
+-                    return Some((output.clone(), true));
+-                } else if let Some(output) = grab.workspace_switch_output() {
+-                    return Some((output.clone(), false));
++                let wrap_x = grab.view_offset_output().is_some();
++                let wrap_y = grab.workspace_switch_output().is_some();
++                if let Some(output) = grab
++                    .view_offset_output()
++                    .or_else(|| grab.workspace_switch_output())
++                {
++                    return Some((output.clone(), wrap_x, wrap_y));
+                 }
+             } else if let Some(grab) = grab.downcast_ref::<MoveGrab>() {
+                 if let Some(output) = grab.view_offset_output() {
+-                    return Some((output.clone(), true));
++                    return Some((output.clone(), true, false));
+                 }
+             }
+             None
+         });
+-        if let Some((output, horizontal)) = spatial_grab.flatten() {
++        if let Some((output, wrap_x, wrap_y)) = spatial_grab.flatten() {
+             if let Some(geo) = self.niri.global_space.output_geometry(&output) {
+                 let geo = geo.to_f64();
+-                if horizontal {
++                if wrap_x {
+                     new_pos.x = (new_pos.x - geo.loc.x).rem_euclid(geo.size.w) + geo.loc.x;
+-                    new_pos.y = new_pos.y.clamp(geo.loc.y, geo.loc.y + geo.size.h - 1.);
+                 } else {
+                     new_pos.x = new_pos.x.clamp(geo.loc.x, geo.loc.x + geo.size.w - 1.);
++                }
++                if wrap_y {
+                     new_pos.y = (new_pos.y - geo.loc.y).rem_euclid(geo.size.h) + geo.loc.y;
++                } else {
++                    new_pos.y = new_pos.y.clamp(geo.loc.y, geo.loc.y + geo.size.h - 1.);
+                 }
+             }
+         }
+@@ -2805,10 +2811,7 @@ impl State {
+             let is_overview_open = self.niri.layout.is_overview_open();
+ 
+             if is_overview_open && !pointer.is_grabbed() && button == Some(MouseButton::Right) {
+-                if let Some((output, ws)) = self.niri.workspace_under_cursor(true) {
+-                    let ws_id = ws.id();
+-                    let ws_idx = self.niri.layout.find_workspace_by_id(ws_id).unwrap().0;
+-
++                if let Some(output) = self.niri.output_under_cursor() {
+                     self.niri.layout.focus_output(&output);
+ 
+                     let location = pointer.current_location();
+@@ -2819,8 +2822,11 @@ impl State {
+                     };
+                     self.niri
+                         .layout
+-                        .view_offset_gesture_begin(&output, Some(ws_idx), false);
+-                    let grab = SpatialMovementGrab::new(start_data, output, ws_id, true);
++                        .workspace_switch_gesture_begin(&output, false);
++                    self.niri
++                        .layout
++                        .view_offset_gesture_begin_all(&output, false);
++                    let grab = SpatialMovementGrab::new(start_data, output, None, true);
+                     pointer.set_grab(self, grab, serial, Focus::Clear);
+                     self.niri
+                         .cursor_manager
+@@ -2857,7 +2863,8 @@ impl State {
+                             button: button_code,
+                             location,
+                         };
+-                        let grab = SpatialMovementGrab::new(start_data, output, ws_id, false);
++                        let grab =
++                            SpatialMovementGrab::new(start_data, output, Some(ws_id), false);
+                         pointer.set_grab(self, grab, serial, Focus::Clear);
+                         self.niri
+                             .cursor_manager
+@@ -3276,64 +3283,46 @@ impl State {
+                     .niri
+                     .overview_scroll_swipe_gesture
+                     .update(horizontal, vertical);
+-                let is_vertical = self.niri.overview_scroll_swipe_gesture.is_vertical();
+ 
+                 if action.end() {
+-                    if is_vertical {
+-                        redraw |= self
+-                            .niri
+-                            .layout
+-                            .workspace_switch_gesture_end(Some(true))
+-                            .is_some();
+-                    } else {
+-                        redraw |= self
+-                            .niri
+-                            .layout
+-                            .view_offset_gesture_end(Some(true))
+-                            .is_some();
+-                    }
++                    redraw |= self
++                        .niri
++                        .layout
++                        .workspace_switch_gesture_end(Some(true))
++                        .is_some();
++                    redraw |= self
++                        .niri
++                        .layout
++                        .view_offset_gesture_end(Some(true))
++                        .is_some();
+                 } else {
+                     // Maybe begin, then update.
+-                    if is_vertical {
+-                        if action.begin() {
+-                            if let Some(output) = self.niri.output_under_cursor() {
+-                                self.niri
+-                                    .layout
+-                                    .workspace_switch_gesture_begin(&output, true);
+-                                redraw = true;
+-                            }
+-                        }
+-
+-                        let res = self
+-                            .niri
+-                            .layout
+-                            .workspace_switch_gesture_update(vertical, timestamp, true);
+-                        if let Some(Some(_)) = res {
++                    if action.begin() {
++                        if let Some(output) = self.niri.output_under_cursor() {
++                            self.niri
++                                .layout
++                                .workspace_switch_gesture_begin(&output, true);
++                            self.niri
++                                .layout
++                                .view_offset_gesture_begin_all(&output, true);
+                             redraw = true;
+                         }
+-                    } else {
+-                        if action.begin() {
+-                            if let Some((output, ws)) = self.niri.workspace_under_cursor(true) {
+-                                let ws_id = ws.id();
+-                                let ws_idx =
+-                                    self.niri.layout.find_workspace_by_id(ws_id).unwrap().0;
++                    }
+ 
+-                                self.niri.layout.view_offset_gesture_begin(
+-                                    &output,
+-                                    Some(ws_idx),
+-                                    true,
+-                                );
+-                                redraw = true;
+-                            }
+-                        }
++                    let res = self
++                        .niri
++                        .layout
++                        .workspace_switch_gesture_update(vertical, timestamp, true);
++                    if let Some(Some(_)) = res {
++                        redraw = true;
++                    }
+ 
+-                        let res = self
+-                            .niri
+-                            .layout
+-                            .view_offset_gesture_update(horizontal, timestamp, true);
+-                        if let Some(Some(_)) = res {
+-                            redraw = true;
+-                        }
++                    let res = self
++                        .niri
++                        .layout
++                        .view_offset_gesture_update(horizontal, timestamp, true);
++                    if let Some(Some(_)) = res {
++                        redraw = true;
+                     }
+                 }
+ 
+@@ -3345,19 +3334,16 @@ impl State {
+             } else {
+                 let mut redraw = false;
+                 if self.niri.overview_scroll_swipe_gesture.reset() {
+-                    if self.niri.overview_scroll_swipe_gesture.is_vertical() {
+-                        redraw |= self
+-                            .niri
+-                            .layout
+-                            .workspace_switch_gesture_end(Some(true))
+-                            .is_some();
+-                    } else {
+-                        redraw |= self
+-                            .niri
+-                            .layout
+-                            .view_offset_gesture_end(Some(true))
+-                            .is_some();
+-                    }
++                    redraw |= self
++                        .niri
++                        .layout
++                        .workspace_switch_gesture_end(Some(true))
++                        .is_some();
++                    redraw |= self
++                        .niri
++                        .layout
++                        .view_offset_gesture_end(Some(true))
++                        .is_some();
+                 }
+                 if redraw {
+                     self.niri.queue_redraw_all();
+@@ -3803,37 +3789,47 @@ impl State {
+         let is_overview_open = self.niri.layout.is_overview_open();
+ 
+         if let Some((cx, cy)) = &mut self.niri.gesture_swipe_3f_cumulative {
+-            *cx += delta_x;
+-            *cy += delta_y;
+-
+-            // Check if the gesture moved far enough to decide. Threshold copied from GNOME Shell.
+-            let (cx, cy) = (*cx, *cy);
+-            if cx * cx + cy * cy >= 16. * 16. {
++            if is_overview_open {
+                 self.niri.gesture_swipe_3f_cumulative = None;
+ 
+                 if let Some(output) = self.niri.output_under_cursor() {
+-                    if cx.abs() > cy.abs() {
+-                        let output_ws = if is_overview_open {
+-                            self.niri.workspace_under_cursor(true)
+-                        } else {
++                    self.niri
++                        .layout
++                        .workspace_switch_gesture_begin(&output, true);
++                    self.niri
++                        .layout
++                        .view_offset_gesture_begin_all(&output, true);
++                }
++            } else {
++                *cx += delta_x;
++                *cy += delta_y;
++
++                // Check if the gesture moved far enough to decide. Threshold copied from GNOME Shell.
++                let (cx, cy) = (*cx, *cy);
++                if cx * cx + cy * cy >= 16. * 16. {
++                    self.niri.gesture_swipe_3f_cumulative = None;
++
++                    if let Some(output) = self.niri.output_under_cursor() {
++                        if cx.abs() > cy.abs() {
+                             // We don't want to accidentally "catch" the wrong workspace during
+                             // animations.
+-                            self.niri.output_under_cursor().and_then(|output| {
+-                                let mon = self.niri.layout.monitor_for_output(&output)?;
+-                                Some((output, mon.active_workspace_ref()))
+-                            })
+-                        };
+-
+-                        if let Some((output, ws)) = output_ws {
+-                            let ws_idx = self.niri.layout.find_workspace_by_id(ws.id()).unwrap().0;
++                            let ws_id = self
++                                .niri
++                                .layout
++                                .monitor_for_output(&output)
++                                .map(|mon| mon.active_workspace_ref().id());
++                            if let Some(ws_id) = ws_id {
++                                let ws_idx =
++                                    self.niri.layout.find_workspace_by_id(ws_id).unwrap().0;
++                                self.niri
++                                    .layout
++                                    .view_offset_gesture_begin(&output, Some(ws_idx), true);
++                            }
++                        } else {
+                             self.niri
+                                 .layout
+-                                .view_offset_gesture_begin(&output, Some(ws_idx), true);
++                                .workspace_switch_gesture_begin(&output, true);
+                         }
+-                    } else {
+-                        self.niri
+-                            .layout
+-                            .workspace_switch_gesture_begin(&output, true);
+                     }
+                 }
+             }
+diff --git a/src/input/scroll_swipe_gesture.rs b/src/input/scroll_swipe_gesture.rs
+index c15ace2..002a921 100644
+--- a/src/input/scroll_swipe_gesture.rs
++++ b/src/input/scroll_swipe_gesture.rs
+@@ -1,13 +1,11 @@
+ //! Swipe gesture from scroll events.
+ //!
+-//! Tracks when to begin, update, and end a swipe gesture from pointer axis events, also whether
+-//! the gesture is vertical or horizontal. Necessary because libinput only provides touchpad swipe
+-//! gesture events for 3+ fingers.
++//! Tracks when to begin, update, and end a swipe gesture from pointer axis events. Necessary
++//! because libinput only provides touchpad swipe gesture events for 3+ fingers.
+ 
+ #[derive(Debug)]
+ pub struct ScrollSwipeGesture {
+     ongoing: bool,
+-    vertical: bool,
+ }
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+@@ -19,10 +17,7 @@ pub enum Action {
+ 
+ impl ScrollSwipeGesture {
+     pub const fn new() -> Self {
+-        Self {
+-            ongoing: false,
+-            vertical: false,
+-        }
++        Self { ongoing: false }
+     }
+ 
+     pub fn update(&mut self, dx: f64, dy: f64) -> Action {
+@@ -31,7 +26,6 @@ impl ScrollSwipeGesture {
+             Action::End
+         } else if !self.ongoing {
+             self.ongoing = true;
+-            self.vertical = dy != 0.;
+             Action::BeginUpdate
+         } else {
+             Action::Update
+@@ -46,10 +40,6 @@ impl ScrollSwipeGesture {
+             false
+         }
+     }
+-
+-    pub fn is_vertical(&self) -> bool {
+-        self.vertical
+-    }
+ }
+ 
+ impl Default for ScrollSwipeGesture {
+diff --git a/src/input/spatial_movement_grab.rs b/src/input/spatial_movement_grab.rs
+index 546929a..35a1853 100644
+--- a/src/input/spatial_movement_grab.rs
++++ b/src/input/spatial_movement_grab.rs
+@@ -18,7 +18,7 @@ pub struct SpatialMovementGrab {
+     start_data: PointerGrabStartData<State>,
+     last_location: Point<f64, Logical>,
+     output: Output,
+-    workspace_id: WorkspaceId,
++    workspace_id: Option<WorkspaceId>,
+     gesture: GestureState,
+ 
+     // Accumulated and applied in frame().
+@@ -32,18 +32,19 @@ enum GestureState {
+     Recognizing,
+     ViewOffset,
+     WorkspaceSwitch,
++    Overview2D,
+ }
+ 
+ impl SpatialMovementGrab {
+     pub fn new(
+         start_data: PointerGrabStartData<State>,
+         output: Output,
+-        workspace_id: WorkspaceId,
+-        is_view_offset: bool,
++        workspace_id: Option<WorkspaceId>,
++        is_overview_2d: bool,
+     ) -> Self {
+         let location = start_data.location;
+-        let gesture = if is_view_offset {
+-            GestureState::ViewOffset
++        let gesture = if is_overview_2d {
++            GestureState::Overview2D
+         } else {
+             GestureState::Recognizing
+         };
+@@ -61,11 +62,19 @@ impl SpatialMovementGrab {
+     }
+ 
+     pub fn view_offset_output(&self) -> Option<&Output> {
+-        (self.gesture == GestureState::ViewOffset).then_some(&self.output)
++        matches!(
++            self.gesture,
++            GestureState::ViewOffset | GestureState::Overview2D
++        )
++        .then_some(&self.output)
+     }
+ 
+     pub fn workspace_switch_output(&self) -> Option<&Output> {
+-        (self.gesture == GestureState::WorkspaceSwitch).then_some(&self.output)
++        matches!(
++            self.gesture,
++            GestureState::WorkspaceSwitch | GestureState::Overview2D
++        )
++        .then_some(&self.output)
+     }
+ 
+     fn on_frame(&mut self, data: &mut State) -> bool {
+@@ -88,10 +97,18 @@ impl SpatialMovementGrab {
+                 if c.x * c.x + c.y * c.y >= 8. * 8. {
+                     if c.x.abs() > c.y.abs() {
+                         self.gesture = GestureState::ViewOffset;
+-                        if let Some((ws_idx, ws)) = layout.find_workspace_by_id(self.workspace_id) {
+-                            if ws.current_output() == Some(&self.output) {
+-                                layout.view_offset_gesture_begin(&self.output, Some(ws_idx), false);
+-                                layout.view_offset_gesture_update(-c.x, timestamp, false)
++                        if let Some(ws_id) = self.workspace_id {
++                            if let Some((ws_idx, ws)) = layout.find_workspace_by_id(ws_id) {
++                                if ws.current_output() == Some(&self.output) {
++                                    layout.view_offset_gesture_begin(
++                                        &self.output,
++                                        Some(ws_idx),
++                                        false,
++                                    );
++                                    layout.view_offset_gesture_update(-c.x, timestamp, false)
++                                } else {
++                                    None
++                                }
+                             } else {
+                                 None
+                             }
+@@ -113,6 +130,15 @@ impl SpatialMovementGrab {
+             GestureState::WorkspaceSwitch => {
+                 layout.workspace_switch_gesture_update(-delta.y, timestamp, false)
+             }
++            GestureState::Overview2D => {
++                let res_y = layout.workspace_switch_gesture_update(-delta.y, timestamp, false);
++                let res_x = layout.view_offset_gesture_update(-delta.x, timestamp, false);
++                match (res_x, res_y) {
++                    (Some(Some(out)), _) | (_, Some(Some(out))) => Some(Some(out)),
++                    (Some(None), _) | (_, Some(None)) => Some(None),
++                    (None, None) => None,
++                }
++            }
+         };
+ 
+         if let Some(output) = res {
+@@ -131,6 +157,11 @@ impl SpatialMovementGrab {
+             GestureState::Recognizing => None,
+             GestureState::ViewOffset => layout.view_offset_gesture_end(Some(false)),
+             GestureState::WorkspaceSwitch => layout.workspace_switch_gesture_end(Some(false)),
++            GestureState::Overview2D => {
++                let res_y = layout.workspace_switch_gesture_end(Some(false));
++                let res_x = layout.view_offset_gesture_end(Some(false));
++                res_y.or(res_x)
++            }
+         };
+ 
+         if let Some(output) = res {
+diff --git a/src/layout/mod.rs b/src/layout/mod.rs
+index 5c4dd63..bc77d5a 100644
+--- a/src/layout/mod.rs
++++ b/src/layout/mod.rs
+@@ -2493,6 +2493,7 @@ impl<W: LayoutElement> Layout<W> {
+         assert!(active_monitor_idx < monitors.len());
+ 
+         let mut saw_view_offset_gesture = false;
++        let mut saw_view_offset_gesture_monitor: Option<usize> = None;
+ 
+         for (idx, monitor) in monitors.iter().enumerate() {
+             assert_eq!(self.clock, monitor.clock);
+@@ -2569,13 +2570,23 @@ impl<W: LayoutElement> Layout<W> {
+                     //     "during an interactive move in the scrolling layout, \
+                     //      all workspaces should be in a view offset gesture"
+                     // );
++                } else if self.overview_open {
++                    if has_view_offset_gesture {
++                        if let Some(prev_idx) = saw_view_offset_gesture_monitor {
++                            assert_eq!(
++                                prev_idx, idx,
++                                "only one monitor can have ongoing view offset gestures in overview"
++                            );
++                        }
++                        saw_view_offset_gesture_monitor = Some(idx);
++                    }
+                 } else if saw_view_offset_gesture {
+                     assert!(
+                         !has_view_offset_gesture,
+                         "only one workspace can have an ongoing view offset gesture"
+                     );
+                 }
+-                saw_view_offset_gesture = has_view_offset_gesture;
++                saw_view_offset_gesture |= has_view_offset_gesture;
+             }
+         }
+     }
+@@ -3662,7 +3673,25 @@ impl<W: LayoutElement> Layout<W> {
+                 if &monitor.output != output
+                     || idx != workspace_idx.unwrap_or(monitor.active_workspace_idx)
+                 {
+-                    ws.view_offset_gesture_end(None);
++                    ws.view_offset_gesture_end(None, self.overview_open);
++                    continue;
++                }
++
++                ws.view_offset_gesture_begin(is_touchpad);
++            }
++        }
++    }
++
++    pub fn view_offset_gesture_begin_all(&mut self, output: &Output, is_touchpad: bool) {
++        let monitors = match &mut self.monitor_set {
++            MonitorSet::Normal { monitors, .. } => monitors,
++            MonitorSet::NoOutputs { .. } => unreachable!(),
++        };
++
++        for monitor in monitors {
++            for ws in &mut monitor.workspaces {
++                if &monitor.output != output {
++                    ws.view_offset_gesture_end(None, self.overview_open);
+                     continue;
+                 }
+ 
+@@ -3686,15 +3715,34 @@ impl<W: LayoutElement> Layout<W> {
+         };
+ 
+         for monitor in monitors {
++            let y_speed =
++                (self.overview_open && is_touchpad).then(|| monitor.overview_touchpad_y_speed());
++
++            let mut matched = false;
++            let mut any_refresh = false;
+             for ws in &mut monitor.workspaces {
++                let ws_delta_x = if let Some(y_speed) = y_speed {
++                    let x_speed = (ws.working_area().size.w
++                        / scrolling::VIEW_GESTURE_WORKING_AREA_MOVEMENT)
++                        .max(1e-6);
++                    delta_x * (y_speed / x_speed)
++                } else {
++                    delta_x
++                };
++
+                 if let Some(refresh) =
+-                    ws.view_offset_gesture_update(delta_x, timestamp, is_touchpad)
++                    ws.view_offset_gesture_update(ws_delta_x, timestamp, is_touchpad)
+                 {
+-                    if refresh {
+-                        return Some(Some(monitor.output.clone()));
+-                    } else {
+-                        return Some(None);
+-                    }
++                    matched = true;
++                    any_refresh |= refresh;
++                }
++            }
++
++            if matched {
++                if any_refresh {
++                    return Some(Some(monitor.output.clone()));
++                } else {
++                    return Some(None);
+                 }
+             }
+         }
+@@ -3709,11 +3757,15 @@ impl<W: LayoutElement> Layout<W> {
+         };
+ 
+         for monitor in monitors {
++            let mut any_ended = false;
+             for ws in &mut monitor.workspaces {
+-                if ws.view_offset_gesture_end(is_touchpad) {
+-                    return Some(monitor.output.clone());
++                if ws.view_offset_gesture_end(is_touchpad, self.overview_open) {
++                    any_ended = true;
+                 }
+             }
++            if any_ended {
++                return Some(monitor.output.clone());
++            }
+         }
+ 
+         None
+@@ -3775,11 +3827,17 @@ impl<W: LayoutElement> Layout<W> {
+ 
+         velocity *=
+             OVERVIEW_GESTURE_RUBBER_BAND.clamp_derivative(0., 1., gesture.start + current_pos);
++        let current_value = gesture.value;
++
++        if self.overview_open && new_value != 1. {
++            self.workspace_switch_gesture_end(None);
++            self.view_offset_gesture_end(None);
++        }
+ 
+         self.overview_open = new_value == 1.;
+         self.overview_progress = Some(OverviewProgress::Animation(Animation::new(
+             self.clock.clone(),
+-            gesture.value,
++            current_value,
+             new_value,
+             velocity,
+             self.options.animations.overview_open_close.0,
+@@ -4594,6 +4652,11 @@ impl<W: LayoutElement> Layout<W> {
+     }
+ 
+     pub fn toggle_overview(&mut self) {
++        if self.overview_open {
++            self.workspace_switch_gesture_end(None);
++            self.view_offset_gesture_end(None);
++        }
++
+         self.overview_open = !self.overview_open;
+ 
+         let from = self.overview_progress.take().map_or(0., |p| p.value());
+@@ -4906,7 +4969,7 @@ impl<W: LayoutElement> Layout<W> {
+                         } else {
+                             // Cancel the view offset gesture after workspace switches, moves, etc.
+                             if !self.overview_open && ws_idx != mon.active_workspace_idx {
+-                                ws.view_offset_gesture_end(None);
++                                ws.view_offset_gesture_end(None, self.overview_open);
+                             }
+                         }
+                     }
+@@ -4915,7 +4978,7 @@ impl<W: LayoutElement> Layout<W> {
+             MonitorSet::NoOutputs { workspaces, .. } => {
+                 for ws in workspaces {
+                     ws.refresh(false, false);
+-                    ws.view_offset_gesture_end(None);
++                    ws.view_offset_gesture_end(None, self.overview_open);
+                 }
+             }
+         }
+@@ -5021,3 +5084,12 @@ fn compute_overview_zoom(options: &Options, overview_progress: Option<f64>) -> f
+         1.
+     }
+ }
++
++pub(super) fn soften_overview_gesture_anim(
++    mut config: niri_config::Animation,
++) -> niri_config::Animation {
++    if let niri_config::animations::Kind::Spring(ref mut spring) = config.kind {
++        spring.stiffness = spring.stiffness.min(450);
++    }
++    config
++}
+diff --git a/src/layout/monitor.rs b/src/layout/monitor.rs
+index 53c0606..ae72e02 100644
+--- a/src/layout/monitor.rs
++++ b/src/layout/monitor.rs
+@@ -1370,6 +1370,14 @@ impl<W: LayoutElement> Monitor<W> {
+         self.workspace_size(zoom) + Size::from((0., gap))
+     }
+ 
++    /// Screen-space logical pixels moved per touchpad delta unit during a vertical workspace
++    /// gesture at the current overview zoom.
++    pub(super) fn overview_touchpad_y_speed(&self) -> f64 {
++        let zoom = self.overview_zoom();
++        let delta_scale = (zoom - 1.) / 2.5 + 1.;
++        self.workspace_size_with_gap(zoom).h / (WORKSPACE_GESTURE_MOVEMENT * delta_scale)
++    }
++
+     pub fn overview_zoom(&self) -> f64 {
+         let progress = self.overview_progress.as_ref().map(|p| p.value());
+         compute_overview_zoom(&self.options, progress)
+@@ -2011,13 +2019,18 @@ impl<W: LayoutElement> Monitor<W> {
+             self.previous_workspace_id = Some(self.workspaces[self.active_workspace_idx].id());
+         }
+ 
++        let mut anim_config = self.options.animations.workspace_switch.0;
++        if self.overview_open {
++            anim_config = super::soften_overview_gesture_anim(anim_config);
++        }
++
+         self.active_workspace_idx = new_idx;
+         self.workspace_switch = Some(WorkspaceSwitch::Animation(Animation::new(
+             self.clock.clone(),
+             gesture.current_idx,
+             new_idx as f64,
+             velocity,
+-            self.options.animations.workspace_switch.0,
++            anim_config,
+         )));
+ 
+         true
+diff --git a/src/layout/scrolling.rs b/src/layout/scrolling.rs
+index 007bcaf..45abb02 100644
+--- a/src/layout/scrolling.rs
++++ b/src/layout/scrolling.rs
+@@ -28,7 +28,7 @@ use crate::utils::ResizeEdge;
+ use crate::window::ResolvedWindowRules;
+ 
+ /// Amount of touchpad movement to scroll the view for the width of one working area.
+-const VIEW_GESTURE_WORKING_AREA_MOVEMENT: f64 = 1200.;
++pub(super) const VIEW_GESTURE_WORKING_AREA_MOVEMENT: f64 = 1200.;
+ 
+ /// A scrollable-tiling space for windows.
+ #[derive(Debug)]
+@@ -3158,7 +3158,11 @@ impl<W: LayoutElement> ScrollingSpace<W> {
+         true
+     }
+ 
+-    pub fn view_offset_gesture_end(&mut self, is_touchpad: Option<bool>) -> bool {
++    pub fn view_offset_gesture_end(
++        &mut self,
++        is_touchpad: Option<bool>,
++        is_overview: bool,
++    ) -> bool {
+         let ViewOffset::Gesture(gesture) = &mut self.view_offset else {
+             return false;
+         };
+@@ -3184,6 +3188,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
+         let velocity = gesture.tracker.velocity() * norm_factor;
+         let pos = gesture.tracker.pos() * norm_factor;
+         let current_view_offset = pos + gesture.delta_from_tracker;
++        let stationary_view_offset = gesture.stationary_view_offset;
+ 
+         if self.columns.is_empty() {
+             self.view_offset = ViewOffset::Static(current_view_offset);
+@@ -3388,10 +3393,22 @@ impl<W: LayoutElement> ScrollingSpace<W> {
+             .unwrap();
+ 
+         let mut new_col_idx = target_snap.col_idx;
++        let horizontal_moved = pos.abs() >= 1.0 || velocity.abs() >= 1.0;
+ 
+-        if !self.is_centering_focused_column() {
++        if !horizontal_moved
++            && (target_snap.view_pos - (active_col_x + stationary_view_offset)).abs() < 1.0
++        {
++            new_col_idx = self.active_column_idx;
++        } else if !self.is_centering_focused_column() {
+             // Focus the furthest window towards the direction of the gesture.
+-            if target_view_offset >= current_view_offset {
++            // Use pos as tie-breaker when velocity is 0 (e.g. slow drag stopped before release).
++            let moving_right = if (target_view_offset - current_view_offset).abs() > 1e-6 {
++                target_view_offset > current_view_offset
++            } else {
++                pos >= 0.
++            };
++
++            if moving_right {
+                 for col_idx in (new_col_idx + 1)..self.columns.len() {
+                     let col = &self.columns[col_idx];
+                     let col_x = self.column_x(col_idx);
+@@ -3472,16 +3489,30 @@ impl<W: LayoutElement> ScrollingSpace<W> {
+ 
+         let target_view_offset = target_snap.view_pos - new_col_x;
+ 
++        let from = current_view_offset + delta;
++        let to = target_view_offset;
++        let mut end_velocity = velocity;
++        if is_overview && ((end_velocity > 0. && from > to) || (end_velocity < 0. && from < to)) {
++            // Dragged past this workspace's bounds while panning a wider workspace; gently damp
++            // outward velocity so it decelerates smoothly and returns without flinging off-screen.
++            end_velocity *= 0.25;
++        }
++
++        let mut anim_config = self.options.animations.horizontal_view_movement.0;
++        if is_overview {
++            anim_config = super::soften_overview_gesture_anim(anim_config);
++        }
++
+         self.view_offset = ViewOffset::Animation(Animation::new(
+             self.clock.clone(),
+-            current_view_offset + delta,
+-            target_view_offset,
+-            velocity,
+-            self.options.animations.horizontal_view_movement.0,
++            from,
++            to,
++            end_velocity,
++            anim_config,
+         ));
+ 
+         // HACK: deal with things like snapping to the right edge of a larger-than-view window.
+-        self.animate_view_offset_to_column(None, new_col_idx, None);
++        self.animate_view_offset_to_column_with_config(None, new_col_idx, None, anim_config);
+ 
+         true
+     }
+@@ -3511,7 +3542,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
+             return;
+         }
+ 
+-        self.view_offset_gesture_end(None);
++        self.view_offset_gesture_end(None, false);
+     }
+ 
+     pub fn interactive_resize_begin(&mut self, window: W::Id, edges: ResizeEdge) -> bool {
+diff --git a/src/layout/tests.rs b/src/layout/tests.rs
+index 31265dd..a8d2310 100644
+--- a/src/layout/tests.rs
++++ b/src/layout/tests.rs
+@@ -3732,6 +3732,173 @@ fn workspace_render_geo_at_fractional_scale() {
+     );
+ }
+ 
++#[test]
++fn overview_2d_gesture_moves_all_workspaces_and_switches_workspace() {
++    let mut ops = vec![Op::AddOutput(1)];
++    for id in [1, 2, 3] {
++        ops.push(Op::AddWindow {
++            params: TestWindowParams::new(id),
++        });
++        ops.push(Op::SetColumnWidth(SizeChange::SetProportion(50.)));
++        ops.push(Op::Communicate(id));
++    }
++    ops.push(Op::FocusWindow(1));
++    ops.push(Op::CompleteAnimations);
++    ops.push(Op::FocusWorkspaceDown);
++    for id in [4, 5, 6] {
++        ops.push(Op::AddWindow {
++            params: TestWindowParams::new(id),
++        });
++        ops.push(Op::SetColumnWidth(SizeChange::SetProportion(50.)));
++        ops.push(Op::Communicate(id));
++    }
++    ops.push(Op::FocusWindow(4));
++    ops.push(Op::CompleteAnimations);
++    ops.push(Op::FocusWorkspaceUp);
++    ops.push(Op::CompleteAnimations);
++    ops.push(Op::ToggleOverview);
++    ops.push(Op::CompleteAnimations);
++
++    let mut layout = check_ops(ops);
++    assert!(layout.is_overview_open());
++
++    let output = layout.outputs().next().unwrap().clone();
++    let (ws0_start, ws1_start) = {
++        let mon = layout.monitor_for_output(&output).unwrap();
++        assert_eq!(mon.active_workspace_idx(), 0);
++        (
++            mon.workspaces[0].scrolling().view_pos(),
++            mon.workspaces[1].scrolling().view_pos(),
++        )
++    };
++
++    layout.workspace_switch_gesture_begin(&output, true);
++    layout.view_offset_gesture_begin_all(&output, true);
++    layout.verify_invariants();
++
++    for step in [100u64, 200, 300] {
++        let ts = Duration::from_millis(step);
++        layout.clock.set_unadjusted(ts);
++        layout.workspace_switch_gesture_update(40.0, ts, true);
++        layout.view_offset_gesture_update(120.0, ts, true);
++    }
++    layout.verify_invariants();
++
++    {
++        let mon = layout.monitor_for_output(&output).unwrap();
++        assert!(mon.workspaces[0].scrolling().view_offset().is_gesture());
++        assert!(mon.workspaces[1].scrolling().view_offset().is_gesture());
++        assert!(mon.workspaces[0].scrolling().view_pos() > ws0_start);
++        assert!(mon.workspaces[1].scrolling().view_pos() > ws1_start);
++        assert!(matches!(mon.workspace_switch, Some(WorkspaceSwitch::Gesture(_))));
++        assert!(mon.workspace_render_idx() > 0.0);
++    }
++
++    layout.clock.set_unadjusted(Duration::from_millis(350));
++    layout.workspace_switch_gesture_end(Some(true));
++    layout.view_offset_gesture_end(Some(true));
++    layout.verify_invariants();
++
++    Op::CompleteAnimations.apply(&mut layout);
++    layout.verify_invariants();
++
++    let mon = layout.monitor_for_output(&output).unwrap();
++    assert_eq!(mon.active_workspace_idx(), 1);
++    assert!(mon.workspaces[0].scrolling().active_column_idx() > 0);
++    assert!(mon.workspaces[1].scrolling().active_column_idx() > 0);
++    assert!(!mon.workspaces[0].scrolling().view_offset().is_gesture());
++    assert!(!mon.workspaces[1].scrolling().view_offset().is_gesture());
++}
++
++#[test]
++fn overview_2d_pure_vertical_gesture_preserves_active_column() {
++    let mut ops = vec![Op::AddOutput(1)];
++    for id in [1, 2] {
++        ops.push(Op::AddWindow {
++            params: TestWindowParams::new(id),
++        });
++        ops.push(Op::SetColumnWidth(SizeChange::SetProportion(50.)));
++        ops.push(Op::Communicate(id));
++    }
++    ops.push(Op::FocusWindow(1));
++    ops.push(Op::CompleteAnimations);
++    ops.push(Op::FocusWorkspaceDown);
++    ops.push(Op::AddWindow {
++        params: TestWindowParams::new(3),
++    });
++    ops.push(Op::Communicate(3));
++    ops.push(Op::FocusWorkspaceUp);
++    ops.push(Op::CompleteAnimations);
++    ops.push(Op::ToggleOverview);
++    ops.push(Op::CompleteAnimations);
++
++    let mut layout = check_ops(ops);
++    let output = layout.outputs().next().unwrap().clone();
++
++    layout.workspace_switch_gesture_begin(&output, true);
++    layout.view_offset_gesture_begin_all(&output, true);
++
++    for step in [100u64, 200, 300] {
++        let ts = Duration::from_millis(step);
++        layout.clock.set_unadjusted(ts);
++        layout.workspace_switch_gesture_update(40.0, ts, true);
++        layout.view_offset_gesture_update(0.0, ts, true);
++    }
++
++    layout.clock.set_unadjusted(Duration::from_millis(350));
++    layout.workspace_switch_gesture_end(Some(true));
++    layout.view_offset_gesture_end(Some(true));
++    layout.verify_invariants();
++
++    Op::CompleteAnimations.apply(&mut layout);
++    layout.verify_invariants();
++
++    let mon = layout.monitor_for_output(&output).unwrap();
++    assert_eq!(mon.active_workspace_idx(), 1);
++    assert_eq!(mon.workspaces[0].scrolling().active_column_idx(), 0);
++}
++
++#[test]
++fn closing_overview_mid_2d_gesture_ends_gestures_cleanly() {
++    let mut ops = vec![Op::AddOutput(1)];
++    for id in [1, 2] {
++        ops.push(Op::AddWindow {
++            params: TestWindowParams::new(id),
++        });
++        ops.push(Op::SetColumnWidth(SizeChange::SetProportion(50.)));
++        ops.push(Op::Communicate(id));
++    }
++    ops.push(Op::FocusWorkspaceDown);
++    ops.push(Op::AddWindow {
++        params: TestWindowParams::new(3),
++    });
++    ops.push(Op::Communicate(3));
++    ops.push(Op::FocusWorkspaceUp);
++    ops.push(Op::CompleteAnimations);
++    ops.push(Op::ToggleOverview);
++    ops.push(Op::CompleteAnimations);
++
++    let mut layout = check_ops(ops);
++    let output = layout.outputs().next().unwrap().clone();
++
++    layout.workspace_switch_gesture_begin(&output, true);
++    layout.view_offset_gesture_begin_all(&output, true);
++    let ts = Duration::from_millis(16);
++    layout.clock.set_unadjusted(ts);
++    layout.workspace_switch_gesture_update(200.0, ts, true);
++    layout.view_offset_gesture_update(120.0, ts, true);
++
++    layout.toggle_overview();
++    assert!(!layout.is_overview_open());
++    layout.verify_invariants();
++
++    let mon = layout.monitor_for_output(&output).unwrap();
++    assert!(!matches!(mon.workspace_switch, Some(WorkspaceSwitch::Gesture(_))));
++    for ws in &mon.workspaces {
++        assert!(!ws.scrolling().view_offset().is_gesture());
++    }
++}
++
+ fn parent_id_causes_loop(layout: &Layout<TestWindow>, id: usize, mut parent_id: usize) -> bool {
+     if parent_id == id {
+         return true;
+diff --git a/src/layout/workspace.rs b/src/layout/workspace.rs
+index 49548a8..be949be 100644
+--- a/src/layout/workspace.rs
++++ b/src/layout/workspace.rs
+@@ -1882,8 +1882,9 @@ impl<W: LayoutElement> Workspace<W> {
+             .view_offset_gesture_update(delta_x, timestamp, is_touchpad)
+     }
+ 
+-    pub fn view_offset_gesture_end(&mut self, is_touchpad: Option<bool>) -> bool {
+-        self.scrolling.view_offset_gesture_end(is_touchpad)
++    pub fn view_offset_gesture_end(&mut self, is_touchpad: Option<bool>, is_overview: bool) -> bool {
++        self.scrolling
++            .view_offset_gesture_end(is_touchpad, is_overview)
+     }
+ 
+     pub fn dnd_scroll_gesture_begin(&mut self) {

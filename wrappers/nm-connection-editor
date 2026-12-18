@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+
+PULL_BIN="${NIRI_PULL_WINDOW:-${XDG_BIN_HOME:-$HOME/.local/bin}/niri-pull-window}"
+APP_BIN="${NM_CONNECTION_EDITOR_BIN:-/usr/bin/nm-connection-editor}"
+
+exec "$PULL_BIN" \
+    --focus-if-exists \
+    --app-id '(?i)^(nm-connection-editor)$' \
+    --skip-arg '--help' --skip-arg '-h' --skip-arg '--version' \
+    -- "$APP_BIN" "$@"

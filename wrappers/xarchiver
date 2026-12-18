@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+
+PULL_BIN="${NIRI_PULL_WINDOW:-${XDG_BIN_HOME:-$HOME/.local/bin}/niri-pull-window}"
+APP_BIN="${XARCHIVER_BIN:-/usr/bin/xarchiver}"
+
+if [ "$#" -eq 0 ]; then
+    exec "$PULL_BIN" \
+        --focus-if-exists \
+        --app-id '(?i)^xarchiver$' \
+        -- "$APP_BIN"
+fi
+exec "$APP_BIN" "$@"

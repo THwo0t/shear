@@ -1,0 +1,26 @@
+#!/bin/sh
+set -eu
+
+PULL_BIN="${NIRI_PULL_WINDOW:-${XDG_BIN_HOME:-$HOME/.local/bin}/niri-pull-window}"
+
+if [ -n "${ZEDIT_BIN:-}" ]; then
+    APP_BIN="$ZEDIT_BIN"
+elif [ -x /usr/bin/zedit ]; then
+    APP_BIN=/usr/bin/zedit
+elif [ -x /usr/bin/zeditor ]; then
+    APP_BIN=/usr/bin/zeditor
+elif [ -x /usr/bin/zed ]; then
+    APP_BIN=/usr/bin/zed
+else
+    echo "zedit wrapper: could not find zed binary in /usr/bin" >&2
+    exit 127
+fi
+
+exec "$PULL_BIN" \
+    --app-id '(?i)^(dev\.zed\.Zed|zed)$' \
+    --wait-new 0.7 \
+    --skip-arg '--new' --skip-arg '-n' \
+    --skip-arg '--wait' --skip-arg '-w' \
+    --skip-arg '--version' --skip-arg '-v' \
+    --skip-arg '--help' --skip-arg '-h' \
+    -- "$APP_BIN" "$@"

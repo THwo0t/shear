@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+
+PULL_BIN="${NIRI_PULL_WINDOW:-${XDG_BIN_HOME:-$HOME/.local/bin}/niri-pull-window}"
+APP_BIN="${THUNAR_SETTINGS_BIN:-/usr/bin/thunar-settings}"
+
+exec "$PULL_BIN" \
+    --focus-if-exists \
+    --app-id '(?i)^thunar$' \
+    --title '(?i)(preferences|首选项)' \
+    -- "$APP_BIN" "$@"

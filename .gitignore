@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+target/
+*.orig
+*.rej
+.DS_Store

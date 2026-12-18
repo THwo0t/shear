@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+
+PULL_BIN="${NIRI_PULL_WINDOW:-${XDG_BIN_HOME:-$HOME/.local/bin}/niri-pull-window}"
+APP_BIN="${PAVUCONTROL_BIN:-/usr/bin/pavucontrol}"
+
+exec "$PULL_BIN" \
+    --app-id '(?i)^(org\.pulseaudio\.pavucontrol|pavucontrol)$' \
+    --skip-arg '--help' --skip-arg '-h' \
+    --skip-arg '--version' \
+    -- "$APP_BIN" "$@"

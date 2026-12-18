@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run scripts, wrappers, and IPC unit tests
+        run: ./scripts/verify.sh
+
+      - name: Verify patch applies cleanly to upstream niri v26.04
+        run: |
+          curl -fsSL -o niri-26.04.tar.gz https://github.com/niri-wm/niri/archive/refs/tags/v26.04.tar.gz
+          mkdir upstream
+          tar -xzf niri-26.04.tar.gz -C upstream
+          patch --dry-run -d upstream/niri-26.04 -p1 < patches/niri-26.04-overview-2d-pan.patch

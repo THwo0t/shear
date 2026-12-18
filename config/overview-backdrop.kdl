@@ -1,0 +1,18 @@
+// Unified stationary full-screen wallpaper backdrop for niri Overview (2D map style).
+// Include this file from ~/.config/niri/config.kdl:
+//   include "shear-overview-backdrop.kdl"
+
+layout {
+    background-color "transparent"
+}
+
+overview {
+    workspace-shadow {
+        off
+    }
+}
+
+layer-rule {
+    match namespace="^wallpaper$"
+    place-within-backdrop true
+}

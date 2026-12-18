@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+
+PULL_BIN="${NIRI_PULL_WINDOW:-${XDG_BIN_HOME:-$HOME/.local/bin}/niri-pull-window}"
+APP_BIN="${BLUEMAN_MANAGER_BIN:-/usr/bin/blueman-manager}"
+
+exec "$PULL_BIN" \
+    --app-id '(?i)^(blueman-manager)$' \
+    --skip-arg '--help' --skip-arg '-h' \
+    -- "$APP_BIN" "$@"

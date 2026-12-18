@@ -1,0 +1,1096 @@
+#!/usr/bin/env python3
+"""Pull an existing single-instance niri window beside the focused window.
+
+Wraps single-instance GUI application launches so that when an existing window
+matches ``--app-id`` (and is not excluded by ``--exclude-title``), forwarding a
+file/URL or re-launching without arguments moves that existing window to the
+active workspace immediately to the right of the previously focused window and
+focuses it. Cold starts and explicit new-window invocations pass straight
+through via ``os.execvp``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import configparser
+import json
+import os
+import re
+import select
+import socket
+import subprocess
+import sys
+import time
+from collections import deque
+from typing import Any
+
+
+IPC_TIMEOUT_SECS = 1.0
+REACT_SETTLE_SECS = 0.08
+
+
+def niri_request(sock_path: str, payload: Any, timeout: float = IPC_TIMEOUT_SECS) -> Any:
+    """Send one JSON request to niri's IPC socket and return the decoded reply."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout)
+        sock.connect(sock_path)
+        sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        chunks: list[bytes] = []
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            nl = chunk.find(b"\n")
+            if nl != -1:
+                chunks.append(chunk[:nl])
+                break
+            chunks.append(chunk)
+    raw = b"".join(chunks).decode("utf-8")
+    if not raw:
+        raise RuntimeError("Empty reply from niri IPC")
+    resp = json.loads(raw)
+    if "Err" in resp:
+        raise RuntimeError(f"niri IPC error: {resp['Err']}")
+    return resp.get("Ok")
+
+
+def niri_action(sock_path: str, action: dict[str, Any]) -> None:
+    """Execute a niri IPC Action."""
+    niri_request(sock_path, {"Action": action})
+
+
+class EventStreamReader:
+    """Line-buffered non-blocking reader over niri's JSON EventStream."""
+
+    def __init__(self, sock_path: str) -> None:
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(IPC_TIMEOUT_SECS)
+        self.sock.connect(sock_path)
+        self.sock.sendall(b'"EventStream"\n')
+        self.buf = b""
+        reply = self._read_line_blocking(IPC_TIMEOUT_SECS)
+        if reply is None:
+            raise RuntimeError("No EventStream handshake reply from niri")
+        parsed = json.loads(reply)
+        if "Err" in parsed:
+            raise RuntimeError(f"EventStream error: {parsed['Err']}")
+
+    def _read_line_blocking(self, timeout: float) -> str | None:
+        deadline = time.monotonic() + timeout
+        while True:
+            nl = self.buf.find(b"\n")
+            if nl != -1:
+                line = self.buf[:nl]
+                self.buf = self.buf[nl + 1 :]
+                return line.decode("utf-8")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            readable, _, _ = select.select([self.sock], [], [], remaining)
+            if not readable:
+                return None
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                return None
+            self.buf += chunk
+
+    def drain_initial(self, timeout: float = 0.2) -> list[dict[str, Any]] | None:
+        """Consume the initial EventStream state burst and return WindowsChanged list."""
+        windows_snapshot: list[dict[str, Any]] | None = None
+        deadline = time.monotonic() + timeout
+        saw_windows = False
+        while True:
+            wait = 0.02 if saw_windows else max(0.0, deadline - time.monotonic())
+            if wait <= 0 and not (b"\n" in self.buf):
+                break
+            line = self._read_line_blocking(wait)
+            if line is None:
+                break
+            ev = json.loads(line)
+            if "WindowsChanged" in ev:
+                windows_snapshot = ev["WindowsChanged"].get("windows")
+                saw_windows = True
+        return windows_snapshot
+
+    def next_event(self, timeout: float) -> dict[str, Any] | None:
+        """Read one JSON event within timeout seconds, or return None on timeout."""
+        line = self._read_line_blocking(timeout)
+        if line is None:
+            return None
+        return json.loads(line)
+
+    def next_event_nowait(self) -> dict[str, Any] | None:
+        """Read one buffered or immediately readable JSON event without blocking."""
+        if b"\n" not in self.buf:
+            readable, _, _ = select.select([self.sock], [], [], 0.0)
+            if not readable:
+                return None
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                return None
+            self.buf += chunk
+            if b"\n" not in self.buf:
+                return None
+        nl = self.buf.find(b"\n")
+        line = self.buf[:nl]
+        self.buf = self.buf[nl + 1 :]
+        return json.loads(line.decode("utf-8"))
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def window_matches(
+    win: dict[str, Any],
+    app_id_re: re.Pattern[str],
+    exclude_title_res: list[re.Pattern[str]],
+    title_re: re.Pattern[str] | None = None,
+) -> bool:
+    """Return True if a niri window matches app_id, optional title, and exclusions."""
+    app_id = win.get("app_id")
+    if not app_id or not app_id_re.search(app_id):
+        return False
+    title = win.get("title") or ""
+    if title_re is not None and not title_re.search(title):
+        return False
+    return not any(pat.search(title) for pat in exclude_title_res)
+
+
+def select_candidates(matching: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Prefer tiled windows over floating ones when both exist."""
+    tiled = [w for w in matching if not w.get("is_floating")]
+    return tiled if tiled else matching
+
+
+def pick_best_target(candidates: list[dict[str, Any]]) -> int:
+    """Choose the most recently focused candidate window id."""
+
+    def sort_key(win: dict[str, Any]) -> tuple[int, int, int]:
+        ts = win.get("focus_timestamp") or {}
+        return (int(ts.get("secs", 0)), int(ts.get("nanos", 0)), int(win["id"]))
+
+    return max(candidates, key=sort_key)["id"]
+
+
+def should_skip_args(cmd_args: list[str], skip_args: list[str]) -> bool:
+    """Return True if command arguments request a new window or non-GUI action."""
+    if not skip_args:
+        return False
+    skip_set = set(skip_args)
+    for arg in cmd_args:
+        if arg == "--":
+            break
+        if arg in skip_set:
+            return True
+        if "=" in arg and arg.split("=", 1)[0] in skip_set:
+            return True
+    return False
+
+
+def get_windows(sock_path: str) -> list[dict[str, Any]]:
+    res = niri_request(sock_path, "Windows")
+    return res["Windows"]
+
+
+def get_workspaces(sock_path: str) -> list[dict[str, Any]]:
+    res = niri_request(sock_path, "Workspaces")
+    return res["Workspaces"]
+
+
+def get_focused_window(sock_path: str) -> dict[str, Any] | None:
+    res = niri_request(sock_path, "FocusedWindow")
+    return res["FocusedWindow"]
+
+
+def find_by_id(items: list[dict[str, Any]], item_id: int | None) -> dict[str, Any] | None:
+    if item_id is None:
+        return None
+    for item in items:
+        if item.get("id") == item_id:
+            return item
+    return None
+
+
+def move_window_to_workspace(
+    sock_path: str,
+    target_id: int,
+    anchor_ws: dict[str, Any],
+    focus: bool,
+) -> None:
+    """Move target_id to anchor_ws, falling back across monitors if needed."""
+    target_ws_id = anchor_ws["id"]
+    niri_action(
+        sock_path,
+        {
+            "MoveWindowToWorkspace": {
+                "window_id": target_id,
+                "reference": {"Id": target_ws_id},
+                "focus": focus,
+            }
+        },
+    )
+    windows = get_windows(sock_path)
+    target = find_by_id(windows, target_id)
+    if target is not None and target.get("workspace_id") == target_ws_id:
+        return
+
+    workspaces = get_workspaces(sock_path)
+    target_ws = find_by_id(workspaces, target.get("workspace_id") if target else None)
+    anchor_output = anchor_ws.get("output")
+    if (
+        target_ws is not None
+        and anchor_output
+        and target_ws.get("output") != anchor_output
+    ):
+        niri_action(
+            sock_path,
+            {"MoveWindowToMonitor": {"id": target_id, "output": anchor_output}},
+        )
+
+    ws_ref: dict[str, Any]
+    if anchor_ws.get("name"):
+        ws_ref = {"Name": anchor_ws["name"]}
+    else:
+        ws_ref = {"Index": anchor_ws["idx"]}
+    niri_action(
+        sock_path,
+        {
+            "MoveWindowToWorkspace": {
+                "window_id": target_id,
+                "reference": ws_ref,
+                "focus": focus,
+            }
+        },
+    )
+
+
+def col_index(win: dict[str, Any] | None) -> int | None:
+    if win is None:
+        return None
+    pos = (win.get("layout") or {}).get("pos_in_scrolling_layout")
+    if not pos or len(pos) < 1:
+        return None
+    return int(pos[0])
+
+
+def pull_window_next_to(
+    sock_path: str,
+    target_id: int,
+    anchor_id: int | None,
+    anchor_ws_id: int | None,
+) -> None:
+    """Move target_id onto anchor_ws directly to the right of anchor_id and focus it."""
+    windows = get_windows(sock_path)
+    workspaces = get_workspaces(sock_path)
+
+    target = find_by_id(windows, target_id)
+    if target is None:
+        return
+
+    anchor_ws = find_by_id(workspaces, anchor_ws_id)
+    if anchor_ws is None:
+        anchor_ws = next((ws for ws in workspaces if ws.get("is_focused")), None)
+    if anchor_ws is None:
+        return
+
+    resolved_ws_id = anchor_ws["id"]
+    anchor = find_by_id(windows, anchor_id)
+    if anchor is not None and anchor.get("workspace_id") != resolved_ws_id:
+        anchor = None
+
+    if anchor is not None and target_id == anchor_id:
+        if not target.get("is_focused"):
+            niri_action(sock_path, {"FocusWindow": {"id": target_id}})
+        return
+
+    if target.get("is_floating"):
+        if target.get("workspace_id") != resolved_ws_id:
+            move_window_to_workspace(sock_path, target_id, anchor_ws, focus=True)
+        niri_action(sock_path, {"FocusWindow": {"id": target_id}})
+        return
+
+    # Move across workspaces first; single-window MoveWindowToWorkspace detaches
+    # target automatically if it was stacked on its original workspace.
+    if target.get("workspace_id") != resolved_ws_id:
+        move_window_to_workspace(sock_path, target_id, anchor_ws, focus=False)
+        windows = get_windows(sock_path)
+        target = find_by_id(windows, target_id)
+        if target is None or target.get("workspace_id") != resolved_ws_id:
+            return
+    else:
+        # On the same workspace, detach target if stacked with other tiled windows.
+        t_col = col_index(target)
+        if t_col is not None:
+            col_peers = [
+                w
+                for w in windows
+                if w.get("workspace_id") == resolved_ws_id
+                and not w.get("is_floating")
+                and col_index(w) == t_col
+            ]
+            if len(col_peers) > 1:
+                niri_action(sock_path, {"ConsumeOrExpelWindowRight": {"id": target_id}})
+                windows = get_windows(sock_path)
+
+    niri_action(sock_path, {"FocusWindow": {"id": target_id}})
+
+    windows = get_windows(sock_path)
+    target = find_by_id(windows, target_id)
+    anchor = find_by_id(windows, anchor_id)
+    target_col = col_index(target)
+    anchor_col = (
+        col_index(anchor)
+        if anchor is not None
+        and anchor.get("workspace_id") == resolved_ws_id
+        and not anchor.get("is_floating")
+        else None
+    )
+
+    if anchor_col is not None and target_col is not None and target_col != anchor_col + 1:
+        desired_idx = (anchor_col + 1) if target_col > anchor_col else anchor_col
+        niri_action(sock_path, {"MoveColumnToIndex": {"index": desired_idx}})
+
+        # Self-verify final relative column position and nudge once if needed.
+        windows = get_windows(sock_path)
+        new_target_col = col_index(find_by_id(windows, target_id))
+        new_anchor_col = col_index(find_by_id(windows, anchor_id))
+        if new_target_col is not None and new_anchor_col is not None:
+            if new_target_col == new_anchor_col + 2:
+                niri_action(sock_path, {"MoveColumnLeft": {}})
+            elif new_target_col == new_anchor_col - 1:
+                niri_action(sock_path, {"MoveColumnRight": {}})
+
+    windows = get_windows(sock_path)
+    final_target = find_by_id(windows, target_id)
+    if final_target is not None and not final_target.get("is_focused"):
+        niri_action(sock_path, {"FocusWindow": {"id": target_id}})
+
+
+def watch_and_decide(
+    stream: EventStreamReader,
+    proc: subprocess.Popen[bytes],
+    app_id_re: re.Pattern[str],
+    exclude_title_res: list[re.Pattern[str]],
+    existing_ids: set[int],
+    candidate_ids: set[int],
+    old_titles: dict[int, str | None],
+    default_target_id: int,
+    wait_new: float,
+    max_wait: float,
+) -> tuple[int | None, int | None]:
+    """Watch EventStream and child process until we know whether to pull and which id."""
+    start_time = time.monotonic()
+    new_window_opened = False
+    reacted_id: int | None = None
+    child_exited_at: float | None = None
+    child_rc: int | None = None
+
+    def process_event(ev: dict[str, Any]) -> None:
+        nonlocal new_window_opened, reacted_id
+        if "WindowOpenedOrChanged" in ev:
+            win = ev["WindowOpenedOrChanged"].get("window") or {}
+            if window_matches(win, app_id_re, exclude_title_res):
+                wid = win.get("id")
+                if wid is not None and wid not in existing_ids:
+                    new_window_opened = True
+                    return
+                if wid in candidate_ids and win.get("title") != old_titles.get(wid):
+                    reacted_id = wid
+        elif "WindowUrgencyChanged" in ev:
+            data = ev["WindowUrgencyChanged"]
+            wid = data.get("id")
+            if data.get("urgent") and wid in candidate_ids:
+                reacted_id = wid
+        elif "WindowFocusChanged" in ev:
+            fid = ev["WindowFocusChanged"].get("id")
+            if fid in candidate_ids:
+                reacted_id = fid
+
+    def drain_pending() -> None:
+        while not new_window_opened:
+            try:
+                ev = stream.next_event_nowait()
+            except (OSError, json.JSONDecodeError):
+                break
+            if ev is None:
+                break
+            process_event(ev)
+
+    while True:
+        now = time.monotonic()
+        if child_rc is None:
+            polled = proc.poll()
+            if polled is not None:
+                child_rc = polled
+                child_exited_at = now
+                if child_rc != 0:
+                    return None, child_rc
+
+        drain_pending()
+        if new_window_opened:
+            return None, child_rc
+
+        if child_exited_at is not None:
+            elapsed_since_exit = now - child_exited_at
+            if reacted_id is not None and elapsed_since_exit >= REACT_SETTLE_SECS:
+                return reacted_id, child_rc
+            if elapsed_since_exit >= wait_new:
+                return (reacted_id if reacted_id is not None else default_target_id), child_rc
+        elif now - start_time >= max_wait:
+            return reacted_id, None
+
+        if child_exited_at is not None:
+            target_elapsed = REACT_SETTLE_SECS if reacted_id is not None else wait_new
+            timeout = max(0.005, min(0.03, target_elapsed - (now - child_exited_at)))
+        else:
+            timeout = max(0.005, min(0.03, max_wait - (now - start_time)))
+
+        try:
+            ev = stream.next_event(timeout)
+        except (OSError, json.JSONDecodeError):
+            ev = None
+
+        if ev:
+            process_event(ev)
+            if new_window_opened:
+                return None, child_rc
+
+
+SAKURA_PREVIEW_TITLES: dict[str, str] = {
+    "neovim": "Neovim — LazyVim",
+    "cava": "Cava — Audio Visualizer",
+    "matrix": "Matrix — Character Rain",
+    "btop": "btop — System Monitor",
+    "bottom": "Bottom — System Monitor",
+    "art": "ASCII Art — Preview",
+    "fish": "Fish — Sakura Terminal",
+}
+
+DESKTOP_BYPASS_STEMS = {
+    "foot",
+    "footclient",
+    "foot-server",
+    "thunar",
+    "thunar-bulk-rename",
+}
+
+DESKTOP_BYPASS_FLAGS = [
+    "--new-window",
+    "-new-window",
+    "--private-window",
+    "-private-window",
+    "--new",
+    "-n",
+    "--new-instance",
+    "--help",
+    "-h",
+    "--version",
+    "-v",
+    "--ProfileManager",
+    "-P",
+    "--no-remote",
+    "--headless",
+]
+
+GENERIC_LAUNCHERS = {
+    "sh",
+    "bash",
+    "env",
+    "python",
+    "python3",
+    "bwrap",
+    "foot",
+    "footclient",
+    "sakura-preview",
+    "xdg-open",
+    "gio",
+}
+
+APP_ID_ALIAS_GROUPS: list[set[str]] = [
+    {
+        "onlyoffice",
+        "desktopeditors",
+        "onlyoffice-desktopeditors",
+        "org.onlyoffice.desktopeditors",
+    },
+    {"firefox", "firefox-bin", "org.mozilla.firefox"},
+    {"wechat", "wechat-niri", "com.tencent.wechat"},
+    {"zedit", "zed", "dev.zed.zed"},
+    {"chatgpt", "codex"},
+    {"claude", "claude-desktop", "com.anthropic.claude"},
+    {"clash-verge", "io.github.clash-verge-rev.clash-verge-rev"},
+    {"flclash", "com.follow.clash"},
+    {"org.fcitx.fcitx5-config-qt", "fcitx5-config-qt", "fcitx5-configtool"},
+    {"assistant6", "assistant"},
+    {"linguist6", "linguist"},
+    {"qdbusviewer6", "qdbusviewer"},
+]
+
+
+def _read_proc_table() -> tuple[dict[int, list[int]], dict[int, str], dict[int, str]]:
+    """Scan /proc once to map ppid->children, pid->comm, and pid->cmdline[0] basename."""
+    children_map: dict[int, list[int]] = {}
+    comm_map: dict[int, str] = {}
+    cmd0_map: dict[int, str] = {}
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return children_map, comm_map, cmd0_map
+
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        try:
+            with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as fh:
+                stat_text = fh.read()
+            lp = stat_text.index("(")
+            rp = stat_text.rindex(")")
+            comm = stat_text[lp + 1 : rp]
+            after = stat_text[rp + 2 :].split()
+            ppid = int(after[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        comm_map[pid] = comm
+        children_map.setdefault(ppid, []).append(pid)
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                raw_cmd = fh.read()
+            if raw_cmd:
+                argv0 = raw_cmd.split(b"\0", 1)[0].decode("utf-8", errors="replace")
+                if argv0:
+                    cmd0_map[pid] = os.path.basename(argv0)
+        except OSError:
+            pass
+    return children_map, comm_map, cmd0_map
+
+
+def pid_has_child_comm(
+    parent_pid: int | None,
+    target_comm: str,
+    proc_table: tuple[dict[int, list[int]], dict[int, str], dict[int, str]] | None = None,
+) -> bool:
+    """Return True if any descendant process of parent_pid matches target_comm."""
+    if not parent_pid or not target_comm:
+        return False
+    children_map, comm_map, cmd0_map = proc_table if proc_table is not None else _read_proc_table()
+    target_l = target_comm.lower()
+    queue: deque[int] = deque(children_map.get(parent_pid, ()))
+    visited: set[int] = {parent_pid}
+    while queue:
+        cpid = queue.popleft()
+        if cpid in visited:
+            continue
+        visited.add(cpid)
+        comm = comm_map.get(cpid, "").lower()
+        cmd0 = cmd0_map.get(cpid, "").lower()
+        if comm == target_l or cmd0 == target_l:
+            return True
+        for grand in children_map.get(cpid, ()):
+            if grand not in visited:
+                queue.append(grand)
+    return False
+
+
+def _read_proc_identity(pid: int | None) -> tuple[str, str]:
+    """Return (comm_lower, exe_basename_lower) for pid, or ('', '') on error."""
+    if not pid:
+        return "", ""
+    comm = ""
+    exe_base = ""
+    try:
+        with open(f"/proc/{pid}/comm", "r", encoding="utf-8", errors="replace") as fh:
+            comm = fh.read().strip().lower()
+    except OSError:
+        pass
+    try:
+        exe_base = os.path.basename(os.readlink(f"/proc/{pid}/exe")).lower()
+    except OSError:
+        pass
+    return comm, exe_base
+
+
+def _parse_desktop_entry(desktop_path: str) -> tuple[str, bool, str]:
+    """Return (startup_wm_class, is_terminal, name) from a .desktop file."""
+    if not desktop_path or not os.path.isfile(desktop_path):
+        return "", False, ""
+    cp = configparser.ConfigParser(interpolation=None, strict=False)
+    try:
+        cp.read(desktop_path, encoding="utf-8")
+    except (configparser.Error, OSError):
+        return "", False, ""
+    if "Desktop Entry" not in cp:
+        return "", False, ""
+    de = cp["Desktop Entry"]
+    wm_class = (de.get("StartupWMClass") or "").strip()
+    is_terminal = (de.get("Terminal") or "").strip().lower() == "true"
+    name = (de.get("Name") or "").strip()
+    return wm_class, is_terminal, name
+
+
+def _extract_cmd_flag_values(args: list[str], flag_names: set[str]) -> list[str]:
+    """Extract values for flags like --app-id=X or --app-id X from command arguments."""
+    values: list[str] = []
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--":
+            break
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            if k in flag_names and v:
+                values.append(v)
+        elif tok in flag_names and i + 1 < len(args):
+            values.append(args[i + 1])
+            i += 1
+        i += 1
+    return values
+
+
+def _is_title_excluded(win: dict[str, Any], exclude_res: list[re.Pattern[str]]) -> bool:
+    title = win.get("title") or ""
+    return any(pat.search(title) for pat in exclude_res)
+
+
+def find_desktop_matching_windows(
+    windows: list[dict[str, Any]],
+    cmd: list[str],
+    desktop_id: str,
+    desktop_path: str,
+) -> list[dict[str, Any]]:
+    """Find existing niri windows corresponding to a desktop entry launch command."""
+    desktop_stem = (
+        desktop_id[:-8].lower() if desktop_id.lower().endswith(".desktop") else desktop_id.lower()
+    )
+    exec_base = os.path.basename(cmd[0]).lower()
+    startup_wm_class, is_terminal, _ = _parse_desktop_entry(desktop_path)
+
+    # Special Case A: sakura-preview <action>
+    if exec_base == "sakura-preview" and len(cmd) >= 2:
+        action = cmd[1]
+        if action == "zed":
+            return [w for w in windows if (w.get("app_id") or "").lower() in {"dev.zed.zed", "zed"}]
+        expected_title = SAKURA_PREVIEW_TITLES.get(action)
+        if expected_title is not None:
+            return [
+                w
+                for w in windows
+                if (w.get("app_id") or "").lower() == "foot" and (w.get("title") or "") == expected_title
+            ]
+        return []
+
+    # Special Case B: thunar-settings (avoid matching regular Thunar file windows)
+    if desktop_stem == "thunar-settings" or exec_base == "thunar-settings":
+        pref_re = re.compile(r"(?i)(preferences|首选项)")
+        return [
+            w
+            for w in windows
+            if (w.get("app_id") or "").lower() == "thunar" and pref_re.search(w.get("title") or "")
+        ]
+
+    # Special Case C: Terminal=true apps launched by fuzzel as `foot -e <prog>`
+    if is_terminal:
+        prog = ""
+        if "-e" in cmd[1:]:
+            e_idx = cmd.index("-e", 1)
+            if e_idx + 1 < len(cmd):
+                prog = os.path.basename(cmd[e_idx + 1])
+        if not prog:
+            prog = desktop_stem
+        prog_l = prog.lower()
+        if not prog_l:
+            return []
+        proc_table = _read_proc_table()
+        matched_term: list[dict[str, Any]] = []
+        for w in windows:
+            w_app = (w.get("app_id") or "").lower()
+            if w_app in {prog_l, desktop_stem}:
+                matched_term.append(w)
+            elif w_app == "foot" and pid_has_child_comm(w.get("pid"), prog_l, proc_table):
+                matched_term.append(w)
+        return matched_term
+
+    # General GUI apps
+    explicit_app_ids = _extract_cmd_flag_values(cmd[1:], {"--app-id"})
+    explicit_all = _extract_cmd_flag_values(cmd[1:], {"--app-id", "--class", "--name"})
+
+    if exec_base in {"foot", "footclient"} and explicit_app_ids:
+        candidate_app_ids = {v.lower() for v in explicit_app_ids}
+    else:
+        candidate_app_ids = {v.lower() for v in explicit_all}
+        if startup_wm_class:
+            candidate_app_ids.add(startup_wm_class.lower())
+        if desktop_stem:
+            candidate_app_ids.add(desktop_stem)
+            if "." in desktop_stem:
+                candidate_app_ids.add(desktop_stem.rsplit(".", 1)[-1])
+
+        exec_cleaned = exec_base
+        for suffix in (".sh", "-niri"):
+            if exec_cleaned.endswith(suffix):
+                exec_cleaned = exec_cleaned[: -len(suffix)]
+        for cand in (exec_base, exec_cleaned):
+            if cand and cand not in GENERIC_LAUNCHERS:
+                candidate_app_ids.add(cand)
+
+        expanded = set(candidate_app_ids)
+        for group in APP_ID_ALIAS_GROUPS:
+            if candidate_app_ids & group:
+                expanded |= group
+        candidate_app_ids = expanded
+
+    exclude_res: list[re.Pattern[str]] = []
+    if candidate_app_ids & {"firefox", "firefox-bin", "org.mozilla.firefox"}:
+        exclude_res.append(re.compile(r"^Picture-in-Picture$"))
+    if candidate_app_ids & {"wechat", "com.tencent.wechat"}:
+        exclude_res.append(re.compile(r"^(Photos and Videos|图片和视频)$"))
+
+    matched = [
+        w
+        for w in windows
+        if (w.get("app_id") or "").lower() in candidate_app_ids and not _is_title_excluded(w, exclude_res)
+    ]
+    if matched:
+        return matched
+
+    # Future-app Wayland /proc fallback (never match shared xwayland-satellite PID)
+    if exec_base and exec_base not in GENERIC_LAUNCHERS and exec_base not in {"foot", "footclient"}:
+        for w in windows:
+            if _is_title_excluded(w, exclude_res):
+                continue
+            comm, exe_base = _read_proc_identity(w.get("pid"))
+            if comm.startswith("xwayland-satell"):
+                continue
+            if comm == exec_base or exe_base == exec_base:
+                matched.append(w)
+
+    return matched
+
+
+def handle_desktop_launch(cmd: list[str]) -> int:
+    """Handle fuzzel launch-prefix invocation: pull existing window or exec cmd."""
+    if not cmd:
+        return 0
+
+    desktop_id = os.environ.get("DESKTOP_ENTRY_ID") or os.environ.get("FUZZEL_DESKTOP_FILE_ID") or ""
+    desktop_path = os.environ.get("DESKTOP_ENTRY_PATH") or ""
+    desktop_action = os.environ.get("DESKTOP_ENTRY_ACTION") or ""
+    desktop_stem = (
+        desktop_id[:-8].lower() if desktop_id.lower().endswith(".desktop") else desktop_id.lower()
+    )
+    exec_base = os.path.basename(cmd[0]).lower()
+
+    if desktop_stem in DESKTOP_BYPASS_STEMS or (not desktop_stem and exec_base in {"foot", "footclient", "thunar"}):
+        os.execvp(cmd[0], cmd)
+    if desktop_action:
+        os.execvp(cmd[0], cmd)
+    if should_skip_args(cmd[1:], DESKTOP_BYPASS_FLAGS):
+        os.execvp(cmd[0], cmd)
+    if exec_base in {"xdg-open", "gio"}:
+        os.execvp(cmd[0], cmd)
+    if exec_base == "sakura-preview" and (len(cmd) < 2 or cmd[1] == "menu"):
+        os.execvp(cmd[0], cmd)
+    if (desktop_stem in {"org.gnome.eog", "eog", "xarchiver"} or exec_base in {"eog", "xarchiver"}) and len(cmd) > 1:
+        os.execvp(cmd[0], cmd)
+    if desktop_stem in {"firefox", "firefox-bin", "org.mozilla.firefox"} or exec_base in {"firefox", "firefox-bin"}:
+        os.execvp(cmd[0], cmd)
+
+    sock_path = os.environ.get("NIRI_SOCKET")
+    if not sock_path or not os.path.exists(sock_path):
+        os.execvp(cmd[0], cmd)
+
+    try:
+        windows = get_windows(sock_path)
+        workspaces = get_workspaces(sock_path)
+        focused_window = get_focused_window(sock_path)
+    except (OSError, KeyError, ValueError, RuntimeError, json.JSONDecodeError):
+        os.execvp(cmd[0], cmd)
+
+    matched = find_desktop_matching_windows(windows, cmd, desktop_id, desktop_path)
+    if not matched:
+        os.execvp(cmd[0], cmd)
+
+    candidates = select_candidates(matched)
+    target_id = pick_best_target(candidates)
+    anchor_id = focused_window.get("id") if focused_window else None
+    anchor_ws_id: int | None = None
+    focused_ws = next((ws for ws in workspaces if ws.get("is_focused")), None)
+    if focused_ws is not None:
+        anchor_ws_id = focused_ws.get("id")
+    elif focused_window is not None:
+        anchor_ws_id = focused_window.get("workspace_id")
+
+    try:
+        pull_window_next_to(
+            sock_path=sock_path,
+            target_id=target_id,
+            anchor_id=anchor_id,
+            anchor_ws_id=anchor_ws_id,
+        )
+    except (OSError, KeyError, ValueError, RuntimeError, json.JSONDecodeError):
+        os.execvp(cmd[0], cmd)
+    return 0
+
+
+def compile_regex(pattern: str) -> re.Pattern[str]:
+    """Compile a regex, normalizing leading ^(?i) flags for Python 3.11+ compatibility."""
+    if pattern.startswith("^(?i)"):
+        pattern = "(?i)^" + pattern[5:]
+    return re.compile(pattern)
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    """Parse options before '--', allowing option values that begin with '-'."""
+    if os.path.basename(sys.argv[0]) == "niri-launch-or-focus":
+        cmd = list(argv)
+        if cmd and cmd[0] == "--desktop-launch":
+            cmd = cmd[1:]
+        if cmd and cmd[0] == "--":
+            cmd = cmd[1:]
+        if not cmd:
+            raise SystemExit("niri-launch-or-focus: error: missing command")
+        return argparse.Namespace(
+            desktop_launch=True,
+            focus_if_exists=True,
+            app_id=None,
+            title=None,
+            exclude_title=[],
+            skip_arg=[],
+            existing_append_arg=[],
+            wait_new=0.25,
+            max_wait=1.5,
+            cmd=cmd,
+        )
+
+    if argv and argv[0] == "--desktop-launch":
+        cmd = list(argv[1:])
+        if cmd and cmd[0] == "--":
+            cmd = cmd[1:]
+        if not cmd:
+            raise SystemExit("niri-pull-window: error: missing command after --desktop-launch")
+        return argparse.Namespace(
+            desktop_launch=True,
+            focus_if_exists=True,
+            app_id=None,
+            title=None,
+            exclude_title=[],
+            skip_arg=[],
+            existing_append_arg=[],
+            wait_new=0.25,
+            max_wait=1.5,
+            cmd=cmd,
+        )
+
+    if "--" in argv:
+        sep = argv.index("--")
+        opt_argv = argv[:sep]
+        cmd = argv[sep + 1 :]
+    else:
+        opt_argv = argv
+        cmd = []
+
+    app_id: str | None = None
+    title: str | None = None
+    exclude_title: list[str] = []
+    skip_arg: list[str] = []
+    existing_append_arg: list[str] = []
+    wait_new = 0.25
+    max_wait = 1.5
+    focus_if_exists = False
+    desktop_launch = False
+
+    i = 0
+    while i < len(opt_argv):
+        tok = opt_argv[i]
+        if tok in ("-h", "--help"):
+            print(
+                "Usage: niri-pull-window --app-id REGEX [--title REGEX] [--exclude-title REGEX ...] "
+                "[--skip-arg ARG ...] [--existing-append-arg ARG ...] [--focus-if-exists] "
+                "[--wait-new FLOAT] [--max-wait FLOAT] -- CMD [ARGS...]\n"
+                "       niri-pull-window --desktop-launch CMD [ARGS...]"
+            )
+            raise SystemExit(0)
+
+        if tok == "--focus-if-exists":
+            focus_if_exists = True
+            i += 1
+            continue
+        if tok == "--desktop-launch":
+            desktop_launch = True
+            i += 1
+            continue
+
+        if "=" in tok and tok.startswith("--"):
+            flag, val = tok.split("=", 1)
+            i += 1
+        else:
+            flag = tok
+            if i + 1 >= len(opt_argv):
+                raise SystemExit(f"niri-pull-window: error: {flag} requires a value")
+            val = opt_argv[i + 1]
+            i += 2
+
+        if flag == "--app-id":
+            app_id = val
+        elif flag == "--title":
+            title = val
+        elif flag == "--exclude-title":
+            exclude_title.append(val)
+        elif flag == "--skip-arg":
+            skip_arg.append(val)
+        elif flag == "--existing-append-arg":
+            existing_append_arg.append(val)
+        elif flag == "--wait-new":
+            try:
+                wait_new = float(val)
+            except ValueError as exc:
+                raise SystemExit(f"niri-pull-window: error: invalid --wait-new: {val}") from exc
+        elif flag == "--max-wait":
+            try:
+                max_wait = float(val)
+            except ValueError as exc:
+                raise SystemExit(f"niri-pull-window: error: invalid --max-wait: {val}") from exc
+        else:
+            raise SystemExit(f"niri-pull-window: error: unknown option: {flag}")
+
+    if not cmd:
+        raise SystemExit("niri-pull-window: error: missing command after --")
+    if not desktop_launch and not app_id:
+        raise SystemExit("niri-pull-window: error: --app-id is required")
+
+    return argparse.Namespace(
+        desktop_launch=desktop_launch,
+        focus_if_exists=focus_if_exists,
+        app_id=app_id,
+        title=title,
+        exclude_title=exclude_title,
+        skip_arg=skip_arg,
+        existing_append_arg=existing_append_arg,
+        wait_new=wait_new,
+        max_wait=max_wait,
+        cmd=cmd,
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    cmd: list[str] = args.cmd
+
+    if args.desktop_launch:
+        return handle_desktop_launch(cmd)
+
+    if should_skip_args(cmd[1:], args.skip_arg):
+        os.execvp(cmd[0], cmd)
+
+    sock_path = os.environ.get("NIRI_SOCKET")
+    if not sock_path or not os.path.exists(sock_path):
+        os.execvp(cmd[0], cmd)
+
+    try:
+        app_id_re = compile_regex(args.app_id)
+        title_re = compile_regex(args.title) if args.title else None
+        exclude_title_res = [compile_regex(p) for p in args.exclude_title]
+    except re.error:
+        os.execvp(cmd[0], cmd)
+
+    try:
+        windows = get_windows(sock_path)
+        workspaces = get_workspaces(sock_path)
+        focused_window = get_focused_window(sock_path)
+    except (OSError, KeyError, ValueError, RuntimeError, json.JSONDecodeError):
+        os.execvp(cmd[0], cmd)
+
+    all_matching = [
+        w for w in windows if window_matches(w, app_id_re, exclude_title_res, title_re=title_re)
+    ]
+    if not all_matching:
+        os.execvp(cmd[0], cmd)
+
+    candidates = select_candidates(all_matching)
+    existing_ids = {w["id"] for w in all_matching}
+    candidate_ids = {w["id"] for w in candidates}
+    old_titles = {w["id"]: w.get("title") for w in candidates}
+    default_target_id = pick_best_target(candidates)
+
+    anchor_id = focused_window.get("id") if focused_window else None
+    anchor_ws_id: int | None = None
+    focused_ws = next((ws for ws in workspaces if ws.get("is_focused")), None)
+    if focused_ws is not None:
+        anchor_ws_id = focused_ws.get("id")
+    elif focused_window is not None:
+        anchor_ws_id = focused_window.get("workspace_id")
+
+    if args.focus_if_exists:
+        try:
+            pull_window_next_to(
+                sock_path=sock_path,
+                target_id=default_target_id,
+                anchor_id=anchor_id,
+                anchor_ws_id=anchor_ws_id,
+            )
+            return 0
+        except (OSError, KeyError, ValueError, RuntimeError, json.JSONDecodeError):
+            os.execvp(cmd[0], cmd)
+
+    stream: EventStreamReader | None = None
+    try:
+        stream = EventStreamReader(sock_path)
+        snapshot = stream.drain_initial(timeout=0.2)
+        if snapshot is not None:
+            snap_matching = [
+                w
+                for w in snapshot
+                if window_matches(w, app_id_re, exclude_title_res, title_re=title_re)
+            ]
+            if not snap_matching:
+                stream.close()
+                os.execvp(cmd[0], cmd)
+            snap_candidates = select_candidates(snap_matching)
+            existing_ids = {w["id"] for w in snap_matching}
+            candidate_ids = {w["id"] for w in snap_candidates}
+            old_titles = {w["id"]: w.get("title") for w in snap_candidates}
+            default_target_id = pick_best_target(snap_candidates)
+    except (OSError, KeyError, ValueError, RuntimeError, json.JSONDecodeError):
+        if stream is not None:
+            stream.close()
+        os.execvp(cmd[0], cmd)
+
+    proc = subprocess.Popen(cmd + args.existing_append_arg)
+    try:
+        target_id, child_rc = watch_and_decide(
+            stream=stream,
+            proc=proc,
+            app_id_re=app_id_re,
+            exclude_title_res=exclude_title_res,
+            existing_ids=existing_ids,
+            candidate_ids=candidate_ids,
+            old_titles=old_titles,
+            default_target_id=default_target_id,
+            wait_new=args.wait_new,
+            max_wait=args.max_wait,
+        )
+    finally:
+        stream.close()
+
+    if target_id is not None:
+        try:
+            pull_window_next_to(
+                sock_path=sock_path,
+                target_id=target_id,
+                anchor_id=anchor_id,
+                anchor_ws_id=anchor_ws_id,
+            )
+        except (OSError, KeyError, ValueError, RuntimeError, json.JSONDecodeError):
+            pass
+
+    if child_rc is not None:
+        return child_rc
+    polled = proc.poll()
+    return polled if polled is not None else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

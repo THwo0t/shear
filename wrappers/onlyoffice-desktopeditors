@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+set -eu
+
+PULL_BIN="${NIRI_PULL_WINDOW:-${XDG_BIN_HOME:-$HOME/.local/bin}/niri-pull-window}"
+APP_BIN="${ONLYOFFICE_BIN:-/usr/bin/onlyoffice-desktopeditors}"
+
+personal_templates="$HOME/.local/share/onlyoffice/default-templates"
+factory_templates=/opt/onlyoffice/desktopeditors/converter/empty
+mounts=()
+if [[ -d "$personal_templates" && -d "$factory_templates" ]]; then
+    for language in en-US zh-CN default; do
+        for template in new.docx new.xlsx new.pptx new.pdf; do
+            source_file="$personal_templates/$language/$template"
+            target_file="$factory_templates/$language/$template"
+            if [[ -f "$source_file" && -f "$target_file" ]]; then
+                mounts+=(--ro-bind "$source_file" "$target_file")
+            fi
+        done
+    done
+fi
+
+if [[ ${#mounts[@]} -gt 0 && -x /usr/bin/bwrap ]]; then
+    exec "$PULL_BIN" \
+        --app-id '(?i)^(DesktopEditors|ONLYOFFICE|onlyoffice-desktopeditors|org\.onlyoffice\.desktopeditors)$' \
+        --skip-arg '--new-document-templates' \
+        --skip-arg '--help' --skip-arg '-h' \
+        --skip-arg '--version' --skip-arg '-v' \
+        -- /usr/bin/bwrap --dev-bind / / "${mounts[@]}" -- "$APP_BIN" "$@"
+fi
+
+exec "$PULL_BIN" \
+    --app-id '(?i)^(DesktopEditors|ONLYOFFICE|onlyoffice-desktopeditors|org\.onlyoffice\.desktopeditors)$' \
+    --skip-arg '--new-document-templates' \
+    --skip-arg '--help' --skip-arg '-h' \
+    --skip-arg '--version' --skip-arg '-v' \
+    -- "$APP_BIN" "$@"
